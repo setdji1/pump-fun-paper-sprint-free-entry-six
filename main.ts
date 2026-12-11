@@ -1,6 +1,6 @@
-// Paper Sprint bot: early-momentum entries with tight exits on the pump.fun replay.
-// The grader runs `node /bot/main.ts`; the strategy lives in strategy.ts and the SDK
-// shim is the kit's sdk/ts/makefun-bot.ts, vendored byte for byte.
+// Pump.fun Paper Sprint: strict momentum entries with tight exits.
+// The grader runs `node /bot/main.ts`; the strategy lives in strategy.ts and the SDK shim is
+// vendored byte for byte at vendor/makefun-bot.ts.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import { createStrategy, DEFAULT_PARAMS } from './strategy.ts';
