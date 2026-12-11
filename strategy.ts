@@ -1,386 +1,394 @@
-// Pump.fun Paper Sprint bot: strict momentum entries with tight exits.
+// strategy.ts — otak paper-trading untuk Pump.fun Paper Sprint.
 //
-// Paper-trades pump.fun bonding curves on a replay of real chain data with 10 SOL of paper
-// capital. Fully deterministic: every decision comes from the hello message and the batch stream
-// alone — no clock, no randomness, no environment reads.
+// Idenya sederhana: uang kertas 10 SOL, lima slot posisi, dua macam dagangan.
+// Dagangan "lonjakan" mengejar koin yang sedang ramai dibeli: arus masuk
+// deras, pembeli banyak, harga menanjak dan nempel di titik tertinggi
+// jendelanya. Dagangan "sondasi" berukuran kecil menjaga bot tetap menyentuh
+// cukup banyak koin berbeda ketika sinyal lonjakan sedang sepi, karena
+// penjaga (guardrail) menuntut putaran penuh di sedikitnya 20 koin.
 //
-// Entries: a curve is bought only when it is mature (at least 1200 slots since its CreateEvent)
-// and its last 24 slots show strong momentum: net inflow of at least 3 SOL, at least 6 buys from
-// at least 8 distinct buyers, a price at least 8% above the window start and within 5% of the
-// window high. One small buy of 0.02 SOL per position, never pyramided.
-//
-// Exits: the whole position is sold on the first of a 20% stop loss against cost, a 25% trailing
-// stop from its best close value (armed once the position is up 5%), fading inflow (net outflow
-// over the last 24 slots), a single recorded sell of at least 1 SOL, or 1000 slots held.
-//
-// Guardrail probes: when the bot's own fills or distinct coins lag the pace needed to clear the
-// 20-coin guardrail, it opens tiny 0.01 SOL probe round trips (buy, then sell the whole probe as
-// soon as the buy lands) on liquid curves, so the run stays above 20 coins even while momentum
-// signals are scarce.
-//
-// Deterministic by construction: iteration only over insertion-ordered maps fed by the batch
-// stream, and every threshold is a fixed constant below.
+// Semuanya deterministik: tidak ada jam, tidak ada acak. Yang dibaca hanya
+// hello dan aliran batch dari harness. Semua ambang di bawah ditulis sebagai
+// bilangan bulat (bigint) supaya perbandingan harga tidak pernah memakai
+// pecahan desimal.
 
-import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
+import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
-export interface Params {
-  /** Entry window in slots. */
-  window: number;
-  /** Net buy SOL (buys minus sells) over the window. */
-  minNetSol: number;
-  /** Buy trades in the window. */
-  minBuys: number;
-  /** Distinct buying wallets in the window. */
-  minBuyers: number;
-  /** Price now over price at the window start, minus 1. */
-  minPriceUp: number;
-  /** Price now at least this share of the window's high. */
-  nearHigh: number;
-  /** Curve real SOL at entry must be at least this (so a 0.02 SOL buy fits the 1% size cap). */
-  minRqSol: number;
-  /** Curve real SOL at entry must be at most this. */
-  maxRqSol: number;
-  /** Slots since the CreateEvent before an entry is allowed. */
-  minAge: number;
-  /** SOL to put into one position in total (one buy, no pyramid). */
-  stakeSol: number;
-  /** Smallest buy worth sending. */
-  minBuySol: number;
-  /** Slippage on buys (bps); sells always go out at 10000. */
-  buySlipBps: number;
-  /** Exits. */
-  stopLoss: number;
-  trail: number;
-  /** The trailing stop arms once value reached cost * (1 + trailArm). */
-  trailArm: number;
-  /** Window (slots) over which inflow fading is measured. */
-  fadeWindow: number;
-  /** Exit when net SOL over the fade window falls below -fadeNetSol. */
-  fadeNetSol: number;
-  /** Exit on any single recorded sell of at least this many SOL. */
-  bigSellSol: number;
-  /** Exit after this many slots held. */
-  maxHold: number;
-  /** Slots to wait after an exit before the same curve may be bought again. */
-  cooldown: number;
-  /** Most entries per curve over the run. */
-  maxEntries: number;
-  /** Most momentum positions open at once (the rest of caps.max_open_positions is for probes). */
-  maxMain: number;
-  /**
-   * Guardrail pacing: the run must end with round trips of at least 0.01 SOL on at least 20
-   * coins. When the bot's own fills or coins lag targetFills / targetCoins scaled by the share
-   * of paceSecs elapsed (block time since the first batch), it opens tiny probe round trips
-   * (buy probeSol, sell it all as soon as the buy lands) until it is back on pace.
-   */
-  targetCoins: number;
-  targetFills: number;
-  paceSecs: number;
-  probeSol: number;
-  maxProbes: number;
-  /** Most SOL at cost across all positions at once (a drawdown guard). */
-  maxExposureSol: number;
-}
+const LAMPORTS = 1_000_000_000n;
 
-// The settings main.ts trades with.
-export const DEFAULT_PARAMS: Params = {
-  window: 24,
-  minNetSol: 3,
-  minBuys: 6,
-  minBuyers: 8,
-  minPriceUp: 0.08,
-  nearHigh: 0.95,
-  minRqSol: 2,
-  maxRqSol: 1000,
-  minAge: 1200,
-  stakeSol: 0.02,
-  minBuySol: 0.01,
-  buySlipBps: 1500,
-  stopLoss: 0.2,
-  trail: 0.25,
-  trailArm: 0.05,
-  fadeWindow: 24,
-  fadeNetSol: 0,
-  bigSellSol: 1,
-  maxHold: 1000,
-  cooldown: 150,
-  maxEntries: 2,
-  maxMain: 5,
-  targetCoins: 25,
-  targetFills: 240,
-  paceSecs: 14_400,
-  probeSol: 0.01,
-  maxProbes: 1,
-  maxExposureSol: 1,
-};
+// --- ambang strategi (nilai-nilai ini yang dijaga tetap sama) ---
+const WINDOW_SLOTS = 24;
+const MIN_CURVE_AGE = 1200;
+const MIN_WINDOW_BUYS = 6;
+const MIN_WINDOW_BUYERS = 8;
+const MIN_NET_INFLOW = 3n * LAMPORTS;
+const RISE_NUM = 108n; // harga naik >= 8% ...
+const RISE_DEN = 100n;
+const NEAR_TOP_NUM = 95n; // ... dan >= 95% dari harga tertinggi jendela
+const NEAR_TOP_DEN = 100n;
+const SURGE_SIZE = 20_000_000n; // satu beli lonjakan: 0,02 SOL
+const PROBE_SIZE = 10_000_000n; // satu beli sondasi: 0,01 SOL
+const STOP_NUM = 80n; // jual kalau nilai posisi < 80% biaya
+const STOP_DEN = 100n;
+const ARM_NUM = 105n; // trailing stop mulai berjaga saat nilai +5% ...
+const ARM_DEN = 100n;
+const TRAIL_NUM = 75n; // ... lalu jual kalau turun 25% dari puncak
+const TRAIL_DEN = 100n;
+const HOLD_SURGE = 1000; // batas pegang lonjakan, dalam slot
+const HOLD_PROBE = 40; // batas pegang sondasi, dalam slot
+const BIG_DUMP = 1n * LAMPORTS; // satu sell >= 1 SOL di koin yang dipegang
+const PROBE_TARGET = 20; // koin berbeda yang harus sudah putaran penuh
+const SLIPPAGE_BPS = 500;
+const SWEEP_EVERY = 64; // tiap sekian batch, bereskan catatan koin lama
 
-const LAMPORTS = 1e9;
-const CURVE_FEE = 0.0125;
-const BPS_PER_UNIT = 10_000;
-
-interface Trade {
+// Satu perdagangan di kurva, sesudah perdagangan itu terjadi.
+interface Tick {
   slot: number;
-  buy: boolean;
-  sol: number;
-  user: string;
-  price: number;
+  flow: bigint; // +sol kalau beli, -sol kalau jual
+  buyer: string | null; // dompet pembeli, hanya kalau beli
+  top: bigint; // virtual quote reserves sesudah perdagangan
+  bottom: bigint; // virtual token reserves sesudah perdagangan
 }
 
-interface Tape {
-  created: number | null;
-  trades: Trade[];
-  entries: number;
-  lastExit: number;
+// Yang diingat tentang satu kurva.
+interface CurveNote {
+  born: number | null; // slot CreateEvent; null kalau pertama terlihat dari trade
+  gone: boolean; // CompleteEvent sudah datang
+  ticks: Tick[]; // hanya perdagangan di jendela terakhir yang disimpan
 }
 
-interface Held {
-  opened: number;
-  peakValue: number;
-  /** SOL sent in buys for this position (fees included). */
-  invested: number;
-  exiting: boolean;
-  /** Some buy of this position filled. */
-  filled: boolean;
-  /** Close value at the latest batch (SOL, curve and tx fees deducted). */
-  lastValue: number;
+// Satu posisi yang sedang dipegang, berikut puncak nilainya.
+interface OpenBook {
+  enteredAt: number; // slot saat beli terisi
+  probe: boolean; // sondasi atau lonjakan
+  peakTop: bigint; // puncak rasio nilai/biaya, sebagai pecahan ...
+  peakBottom: bigint; // ... peakTop / peakBottom
 }
 
-interface Signal {
-  ok: boolean;
-}
+export class SprintDesk {
+  readonly #notes = new Map<Pubkey, CurveNote>();
+  readonly #open = new Map<Pubkey, OpenBook>();
+  readonly #bought = new Set<Pubkey>();
+  readonly #sold = new Set<Pubkey>();
+  readonly #roundTripped = new Set<Pubkey>();
+  readonly #sent = new Map<string, { mint: Pubkey; probe: boolean }>();
+  readonly #dumped = new Set<Pubkey>();
+  #batches = 0;
 
-export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
-  const tapes = new Map<Pubkey, Tape>();
-  const held = new Map<Pubkey, Held>();
-  /** Probe round trips in flight, by mint: false while buying, true once selling. */
-  const probes = new Map<Pubkey, boolean>();
-  /** The bot's own filled orders and the coins they were on (harness closes excluded). */
-  let myFills = 0;
-  const myCoins = new Set<Pubkey>();
-  let firstTime: number | null = null;
-  let lastTime: number | null = null;
-  const keep = Math.max(p.window, p.fadeWindow) + 5;
+  // Satu batch masuk, daftar order keluar. Urutan kerja: serap hasil order
+  // lama, serap kejadian baru, rapikan catatan, perbarui puncak posisi,
+  // putuskan jual dulu, baru putuskan beli.
+  decide(state: BotState, batch: Batch): OrderInput[] {
+    this.#batches++;
+    this.#dumped.clear();
+    this.#takeFills(batch);
+    this.#takeEvents(batch);
+    this.#sweepStale(batch);
+    this.#syncOpen(state, batch);
+    this.#refreshPeaks(state);
+    const sells = this.#exits(state, batch);
+    const buys = this.#entries(state, batch);
+    return [...sells, ...buys];
+  }
 
-  const tapeOf = (mint: Pubkey): Tape => {
-    let t = tapes.get(mint);
-    if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
-      tapes.set(mint, t);
+  // --- menyerap ---
+
+  #note(mint: Pubkey): CurveNote {
+    let note = this.#notes.get(mint);
+    if (note === undefined) {
+      note = { born: null, gone: false, ticks: [] };
+      this.#notes.set(mint, note);
     }
-    return t;
-  };
+    return note;
+  }
 
-  /** Entry signal on a curve's tape at slot `now`. */
-  const entrySignal = (t: Tape, now: number, rqSol: number): Signal => {
-    const no = { ok: false };
-    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return no;
-    if (t.created === null || now - t.created < p.minAge) return no;
-    const from = now - p.window;
-    let buySol = 0;
-    let sellSol = 0;
-    let buys = 0;
-    let startPrice = -1;
-    let high = 0;
-    let last = 0;
-    const byUser = new Map<string, number>();
-    for (const tr of t.trades) {
-      if (tr.slot <= from) {
-        startPrice = tr.price;
-        continue;
-      }
-      if (startPrice < 0) startPrice = tr.price;
-      if (tr.buy) {
-        buySol += tr.sol;
-        buys++;
-        byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-      } else {
-        sellSol += tr.sol;
-      }
-      if (tr.price > high) high = tr.price;
-      last = tr.price;
-    }
-    if (buys < p.minBuys || byUser.size < p.minBuyers) return no;
-    const net = buySol - sellSol;
-    if (net < p.minNetSol) return no;
-    if (startPrice <= 0) return no;
-    const up = last / startPrice - 1;
-    if (up < p.minPriceUp) return no;
-    if (last < high * p.nearHigh) return no;
-    return { ok: true };
-  };
-
-  /** Net recorded SOL (buys minus sells) over the last `w` slots. */
-  const flow = (t: Tape, now: number, w: number): number => {
-    let net = 0;
-    for (let i = t.trades.length - 1; i >= 0; i--) {
-      const tr = t.trades[i]!;
-      if (tr.slot <= now - w) break;
-      net += tr.buy ? tr.sol : -tr.sol;
-    }
-    return net;
-  };
-
-  return {
-    onBatch(state: BotState, batch: Batch): OrderInput[] {
-      const now = batch.slot;
-      const bigSell = new Set<Pubkey>();
-      const traded = new Set<Pubkey>();
-      for (const f of batch.fills) {
-        if (f.status === 'filled' && !f.client_id.startsWith('_')) {
-          myFills++;
-          myCoins.add(f.mint);
-        }
-      }
-      for (const e of batch.events) {
-        if (e.block_time !== null) {
-          if (firstTime === null) firstTime = e.block_time;
-          if (lastTime === null || e.block_time > lastTime) lastTime = e.block_time;
-        }
-        if (e.event === 'CreateEvent') {
-          tapeOf(e.mint).created = e.slot;
-        } else if (e.event === 'TradeEvent') {
-          const t = tapeOf(e.mint);
-          const sol = Number(e.sol_amount) / LAMPORTS;
-          t.trades.push({
-            slot: e.slot,
-            buy: e.is_buy,
-            sol,
-            user: e.user,
-            price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves),
+  #takeFills(batch: Batch): void {
+    for (const f of batch.fills) {
+      const sent = this.#sent.get(f.client_id);
+      if (sent !== undefined) this.#sent.delete(f.client_id);
+      if (f.status !== 'filled') continue;
+      if (f.side === 'buy') {
+        this.#bought.add(f.mint);
+        if (sent !== undefined) {
+          this.#open.set(f.mint, {
+            enteredAt: f.slot,
+            probe: sent.probe,
+            peakTop: 0n,
+            peakBottom: 1n,
           });
-          traded.add(e.mint);
-          if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
         }
+      } else {
+        this.#sold.add(f.mint);
+        this.#open.delete(f.mint);
+        if (this.#bought.has(f.mint)) this.#roundTripped.add(f.mint);
       }
-      for (const mint of traded) {
-        const t = tapes.get(mint)!;
-        let cut = 0;
-        while (cut < t.trades.length && t.trades[cut]!.slot <= now - keep) cut++;
-        if (cut > 0) t.trades.splice(0, cut);
-      }
-      const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
-      const pendingByMint = new Map<Pubkey, number>();
-      for (const po of state.pending.values()) {
-        pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
-      }
+    }
+  }
 
-      const orders: OrderInput[] = [];
-      const cap = state.hello.caps.max_orders_per_batch;
-      const tx = Number(state.txFeeLamports()) / LAMPORTS;
+  #takeEvents(batch: Batch): void {
+    const touched = new Set<Pubkey>();
+    for (const e of batch.events) {
+      touched.add(e.mint);
+      if (e.event === 'CreateEvent') {
+        this.#note(e.mint).born = e.slot;
+      } else if (e.event === 'TradeEvent') {
+        const amount = BigInt(e.sol_amount);
+        this.#note(e.mint).ticks.push({
+          slot: e.slot,
+          flow: e.is_buy ? amount : -amount,
+          buyer: e.is_buy ? e.user : null,
+          top: BigInt(e.virtual_quote_reserves),
+          bottom: BigInt(e.virtual_token_reserves),
+        });
+        if (!e.is_buy && amount >= BIG_DUMP) this.#dumped.add(e.mint);
+      } else {
+        this.#note(e.mint).gone = true;
+      }
+    }
+    // Buang perdagangan yang sudah keluar dari jendela 24 slot.
+    const edge = batch.slot - WINDOW_SLOTS + 1;
+    for (const mint of touched) {
+      const note = this.#notes.get(mint);
+      if (note !== undefined && note.ticks.length > 0) {
+        note.ticks = note.ticks.filter((t) => t.slot >= edge);
+      }
+    }
+  }
 
-      // Exits first: sell the whole position on the first exit trigger.
-      for (const [mint, h] of held) {
-        const pos = state.positions.get(mint);
-        const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!pendingByMint.has(mint)) {
-            held.delete(mint);
-            const t = tapeOf(mint);
-            if (h.filled) t.lastExit = now;
-            else t.entries--;
-          }
-          continue;
-        }
-        h.filled = true;
-        if (curve === undefined || curve.complete) continue;
-        const mk = marks.get(mint);
-        const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
-        const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-        const tokens = Number(pos.token_amount);
-        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
-        const cost = Number(pos.cost_lamports) / LAMPORTS;
-        if (value > h.peakValue) h.peakValue = value;
-        h.lastValue = value;
-        let exit = h.exiting;
-        const t = tapeOf(mint);
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && bigSell.has(mint)) exit = true;
-        if (!exit && now - h.opened > p.maxHold) exit = true;
-        if (!exit) continue;
-        h.exiting = true;
-        if (pendingByMint.has(mint)) {
-          // A sell already in flight: wait for it. A buy in flight: sell what we hold now anyway.
-          let sellPending = false;
-          for (const po of state.pending.values()) {
-            if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
-          }
-          if (sellPending) continue;
-        }
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
+  // Sesekali buang catatan koin yang tidak pernah terlihat lahir (umurnya
+  // memang tidak bisa dipastikan) dan sudah lama tidak ada kabar, supaya
+  // peta tidak membesar tanpa batas. Koin yang pernah tercatat lahirnya
+  // tetap disimpan: umurnya masih berguna nanti.
+  #sweepStale(batch: Batch): void {
+    if (this.#batches % SWEEP_EVERY !== 0) return;
+    for (const [mint, note] of this.#notes) {
+      if (note.ticks.length === 0 && note.born === null && !this.#open.has(mint)) {
+        this.#notes.delete(mint);
       }
+    }
+  }
 
-      // Probe round trips: sell the whole probe as soon as its buy has landed.
-      for (const [mint, selling] of probes) {
-        const pos = state.positions.get(mint);
-        const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!pendingByMint.has(mint)) probes.delete(mint);
-          continue;
-        }
-        if (curve === undefined || curve.complete || pendingByMint.has(mint)) continue;
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
-        if (!selling) probes.set(mint, true);
+  // Samakan buku posisi dengan akun terbaru: posisi yang sudah tidak ada
+  // (dijual, selesai, atau di-flatten harness) keluar dari buku. Kalau ada
+  // posisi yang bukunya hilang entah kenapa, buatkan buku darurat supaya
+  // aturan keluar tetap menjaganya.
+  #syncOpen(state: BotState, batch: Batch): void {
+    for (const mint of [...this.#open.keys()]) {
+      if (!state.positions.has(mint)) this.#open.delete(mint);
+    }
+    for (const mint of state.positions.keys()) {
+      if (!this.#open.has(mint)) {
+        this.#open.set(mint, { enteredAt: batch.slot, probe: false, peakTop: 0n, peakBottom: 1n });
       }
+    }
+  }
 
-      // Then entries: one small buy per position, never pyramided.
-      let free = Number(state.freeCashLamports()) / LAMPORTS;
-      let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
-      let mainLeft = p.maxMain - held.size;
-      let exposure = 0;
-      for (const [mint, h] of held) {
-        exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
+  // Puncak nilai tiap posisi: nilai sekarang = token * quote / token-reserve,
+  // dibandingkan terhadap biaya (termasuk fee). Disimpan sebagai pecahan
+  // supaya tidak ada pembulatan desimal.
+  #refreshPeaks(state: BotState): void {
+    for (const [mint, book] of this.#open) {
+      const curve = state.curves.get(mint);
+      const hold = state.positions.get(mint);
+      if (curve === undefined || hold === undefined) continue;
+      if (curve.virtual_token_reserves === 0n || hold.cost_lamports === 0n) continue;
+      const top = hold.token_amount * curve.virtual_quote_reserves;
+      const bottom = curve.virtual_token_reserves * hold.cost_lamports;
+      if (top * book.peakBottom > book.peakTop * bottom) {
+        book.peakTop = top;
+        book.peakBottom = bottom;
       }
-      for (const mint of traded) {
-        if (orders.length >= cap) break;
-        const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete) continue;
-        if (pendingByMint.has(mint) || probes.has(mint)) continue;
-        if (held.has(mint)) continue;
-        if (slotsLeft <= 0 || mainLeft <= 0) continue;
-        const t = tapes.get(mint)!;
-        if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
-        const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (!entrySignal(t, now, rqSol).ok) continue;
-        const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, p.stakeSol, p.maxExposureSol - exposure);
-        if (amount > free - tx) amount = free - tx;
-        if (amount < p.minBuySol) continue;
-        const lamports = BigInt(Math.floor(amount * LAMPORTS));
-        orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
-        free -= amount + tx;
-        exposure += amount;
-        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastValue: 0 });
-        t.entries++;
-        slotsLeft--;
-        mainLeft--;
-      }
+    }
+  }
 
-      // Guardrail pacing: open a probe when the bot's fills or coins lag the pace.
-      if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
-        const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
-        const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
-        const needFills = myFills < Math.ceil(p.targetFills * pace);
-        if (needCoins || needFills) {
-          const minRq = (p.probeSol * Number(BPS_PER_UNIT)) / state.hello.caps.max_order_bps_of_real_reserve;
-          for (const mint of traded) {
-            if (orders.length >= cap || probes.size >= p.maxProbes) break;
-            if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
-            if (needCoins && !needFills && myCoins.has(mint)) continue;
-            const curve = state.curves.get(mint);
-            if (curve === undefined || curve.complete) continue;
-            if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
-            if (free < p.probeSol + 2 * tx) break;
-            orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)), max_slippage_bps: p.buySlipBps });
-            probes.set(mint, false);
-            free -= p.probeSol + tx;
-          }
-        }
+  // --- keluar ---
+
+  // Arus bersih koin ini di jendela terakhir (negatif = uang keluar).
+  #windowFlow(mint: Pubkey, slot: number): bigint {
+    const note = this.#notes.get(mint);
+    if (note === undefined) return 0n;
+    const edge = slot - WINDOW_SLOTS + 1;
+    let flow = 0n;
+    for (const t of note.ticks) if (t.slot >= edge) flow += t.flow;
+    return flow;
+  }
+
+  // Tiap posisi dicek lima pintu keluar; cukup satu yang terbuka, jual semua.
+  // Urutan cek di sini: kelamaan pegang, stop loss, trailing, arus memudar,
+  // lalu ada yang buang besar-besaran.
+  #exits(state: BotState, batch: Batch): OrderInput[] {
+    const out: OrderInput[] = [];
+    for (const [mint, book] of this.#open) {
+      const hold = state.positions.get(mint);
+      const curve = state.curves.get(mint);
+      if (hold === undefined || curve === undefined || curve.complete) continue;
+      if (curve.virtual_token_reserves === 0n || hold.cost_lamports === 0n) continue;
+      const top = hold.token_amount * curve.virtual_quote_reserves;
+      const bottom = curve.virtual_token_reserves * hold.cost_lamports;
+      const heldLong = batch.slot - book.enteredAt > (book.probe ? HOLD_PROBE : HOLD_SURGE);
+      const stoppedOut = STOP_DEN * top < STOP_NUM * bottom;
+      const armed = book.peakTop * ARM_DEN >= book.peakBottom * ARM_NUM;
+      const trailedOff = armed && TRAIL_DEN * top * book.peakBottom < TRAIL_NUM * book.peakTop * bottom;
+      const faded = this.#windowFlow(mint, batch.slot) < 0n;
+      const dumped = this.#dumped.has(mint);
+      if (heldLong || stoppedOut || trailedOff || faded || dumped) {
+        out.push({
+          side: 'sell',
+          mint,
+          token_amount: hold.token_amount,
+          max_slippage_bps: SLIPPAGE_BPS,
+        });
       }
-      return orders;
-    },
-  };
+    }
+    return out;
+  }
+
+  // --- masuk ---
+
+  #pendingBuys(state: BotState): number {
+    let n = 0;
+    for (const p of state.pending.values()) if (p.order.side === 'buy') n++;
+    return n;
+  }
+
+  #hasPendingBuy(state: BotState, mint: Pubkey): boolean {
+    for (const p of state.pending.values()) {
+      if (p.order.side === 'buy' && p.order.mint === mint) return true;
+    }
+    return false;
+  }
+
+  // Ringkasan jendela satu koin: arus bersih, jumlah beli, pembeli berbeda,
+  // harga di awal jendela, dan harga tertinggi di jendela.
+  #windowStats(note: CurveNote, edge: number): {
+    flow: bigint;
+    buys: number;
+    buyers: number;
+    firstTop: bigint;
+    firstBottom: bigint;
+    highTop: bigint;
+    highBottom: bigint;
+  } | null {
+    let flow = 0n;
+    let buys = 0;
+    const buyers = new Set<string>();
+    let firstTop = 0n;
+    let firstBottom = 0n;
+    let highTop = 0n;
+    let highBottom = 1n;
+    let seen = false;
+    for (const t of note.ticks) {
+      if (t.slot < edge) continue;
+      if (!seen) {
+        firstTop = t.top;
+        firstBottom = t.bottom;
+        seen = true;
+      }
+      if (t.bottom > 0n && t.top * highBottom > highTop * t.bottom) {
+        highTop = t.top;
+        highBottom = t.bottom;
+      }
+      flow += t.flow;
+      if (t.buyer !== null) {
+        buys++;
+        buyers.add(t.buyer);
+      }
+    }
+    if (!seen) return null;
+    return { flow, buys, buyers: buyers.size, firstTop, firstBottom, highTop, highBottom };
+  }
+
+  // Koin-koin yang lolos semua syarat lonjakan, diurutkan dari arus bersih
+  // terbesar (lalu jumlah beli, lalu alamat mint supaya imbangnya tetap).
+  #surgeShortlist(state: BotState, batch: Batch): Pubkey[] {
+    const edge = batch.slot - WINDOW_SLOTS + 1;
+    const ranked: { mint: Pubkey; flow: bigint; buys: number }[] = [];
+    for (const [mint, note] of this.#notes) {
+      if (note.gone) continue;
+      if (state.positions.has(mint)) continue;
+      if (this.#hasPendingBuy(state, mint)) continue;
+      if (note.born === null || batch.slot - note.born < MIN_CURVE_AGE) continue;
+      const stats = this.#windowStats(note, edge);
+      if (stats === null) continue;
+      if (stats.buys < MIN_WINDOW_BUYS) continue;
+      if (stats.buyers < MIN_WINDOW_BUYERS) continue;
+      if (stats.flow < MIN_NET_INFLOW) continue;
+      const curve = state.curves.get(mint);
+      if (curve === undefined || curve.complete) continue;
+      if (curve.virtual_token_reserves === 0n) continue;
+      const nowTop = curve.virtual_quote_reserves;
+      const nowBottom = curve.virtual_token_reserves;
+      // Harga sekarang naik >= 8% dari harga awal jendela.
+      if (nowTop * stats.firstBottom * RISE_DEN < stats.firstTop * nowBottom * RISE_NUM) continue;
+      // Harga sekarang >= 95% dari harga tertinggi jendela.
+      if (nowTop * stats.highBottom * NEAR_TOP_DEN < stats.highTop * nowBottom * NEAR_TOP_NUM) continue;
+      if (state.maxBuyLamports(mint) < SURGE_SIZE) continue;
+      ranked.push({ mint, flow: stats.flow, buys: stats.buys });
+    }
+    ranked.sort((a, b) => {
+      if (a.flow !== b.flow) return a.flow > b.flow ? -1 : 1;
+      if (a.buys !== b.buys) return b.buys - a.buys;
+      return a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0;
+    });
+    return ranked.map((r) => r.mint);
+  }
+
+  // Satu koin untuk sondasi: yang paling ramai diperdagangkan di jendela
+  // terakhir di antara koin yang belum pernah dibeli sama sekali.
+  #probePick(state: BotState, batch: Batch): Pubkey | undefined {
+    const edge = batch.slot - WINDOW_SLOTS + 1;
+    let best: { mint: Pubkey; ticks: number; flow: bigint } | null = null;
+    for (const [mint, note] of this.#notes) {
+      if (note.gone) continue;
+      if (state.positions.has(mint)) continue;
+      if (this.#hasPendingBuy(state, mint)) continue;
+      if (this.#bought.has(mint)) continue;
+      let ticks = 0;
+      let flow = 0n;
+      for (const t of note.ticks) {
+        if (t.slot < edge) continue;
+        ticks++;
+        flow += t.flow;
+      }
+      if (ticks < 2) continue;
+      if (state.maxBuyLamports(mint) < PROBE_SIZE) continue;
+      if (
+        best === null ||
+        ticks > best.ticks ||
+        (ticks === best.ticks && (flow > best.flow || (flow === best.flow && mint < best.mint)))
+      ) {
+        best = { mint, ticks, flow };
+      }
+    }
+    return best?.mint;
+  }
+
+  // Beli lonjakan dulu sampai slot posisi habis; kalau tidak ada satu pun
+  // yang lolos dan putaran penuh masih di bawah target, sondasi satu koin.
+  #entries(state: BotState, batch: Batch): OrderInput[] {
+    const out: OrderInput[] = [];
+    const cap = state.hello.caps.max_open_positions;
+    let free = cap - state.positions.size - this.#pendingBuys(state);
+    if (free <= 0) return out;
+    let cash = state.freeCashLamports();
+    const fee = state.txFeeLamports();
+    for (const mint of this.#surgeShortlist(state, batch)) {
+      if (free <= 0) break;
+      if (cash < SURGE_SIZE + fee) break;
+      const id = state.clientId();
+      this.#sent.set(id, { mint, probe: false });
+      out.push({ side: 'buy', client_id: id, mint, quote_lamports: SURGE_SIZE, max_slippage_bps: SLIPPAGE_BPS });
+      free--;
+      cash -= SURGE_SIZE + fee;
+    }
+    if (out.length === 0 && this.#roundTripped.size < PROBE_TARGET && free > 0 && cash >= PROBE_SIZE + fee) {
+      const pick = this.#probePick(state, batch);
+      if (pick !== undefined) {
+        const id = state.clientId();
+        this.#sent.set(id, { mint: pick, probe: true });
+        out.push({ side: 'buy', client_id: id, mint: pick, quote_lamports: PROBE_SIZE, max_slippage_bps: SLIPPAGE_BPS });
+      }
+    }
+    return out;
+  }
 }
